@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = PLUGIN_ROOT / "scripts" / "ideavault.py"
@@ -156,6 +157,99 @@ class IdeaVaultBackendTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual([d["name"] for d in res["dirs"]], ["sub1"])
         self.assertEqual(res["mdFiles"], ["notes.md"])
+
+    def test_sensitive_copy_does_not_fallback_without_sensitive_flag(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, returncode=1)
+
+        with (
+            mock.patch.object(ideavault, "_find_fixed_binary", return_value="/usr/bin/wl-copy"),
+            mock.patch.object(ideavault.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(ideavault.subprocess, "Popen") as mock_popen,
+        ):
+            with self.assertRaises(ideavault.VaultError) as ctx:
+                ideavault.handle_copy({"text": "top-secret-password", "sensitive": True, "clearAfter": 25})
+
+        self.assertEqual(ctx.exception.code, "sensitive_copy_failed")
+        self.assertEqual(calls, [["/usr/bin/wl-copy", "--sensitive"]])
+        mock_popen.assert_not_called()
+
+    def test_sensitive_copy_succeeds_with_sensitive_flag(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, returncode=0)
+
+        with (
+            mock.patch.object(ideavault, "_find_fixed_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(ideavault.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(ideavault.subprocess, "Popen") as mock_popen,
+        ):
+            res = ideavault.handle_copy({"text": "top-secret-password", "sensitive": True, "clearAfter": 25})
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["sensitive"])
+        self.assertEqual(res["clearAfter"], 25)
+        self.assertEqual(calls, [["/usr/bin/wl-copy", "--sensitive"]])
+        mock_popen.assert_called_once()
+
+    def test_symlinks_and_fifos_are_rejected_without_following(self) -> None:
+        self.storage.mkdir(parents=True, exist_ok=True)
+        outside = self.base / "outside_secret.txt"
+        outside.write_text("SECRET_OUTSIDE_DATA", encoding="utf-8")
+
+        # Symlinked ideas.md must not be followed
+        (self.storage / "ideas.md").symlink_to(outside)
+        status = run_cli({"action": "status", "storageDir": str(self.storage), "ideasFile": "ideas.md"}, self.env)
+        self.assertTrue(status["ok"])
+        self.assertFalse(status["ideasExists"])
+        self.assertEqual(status["content"], "")
+
+        # Symlinked vault.enc must be rejected on unlock, save, change_pin, and init
+        (self.storage / "vault.enc").symlink_to(outside)
+        for req in (
+            {"action": "vault_unlock", "storageDir": str(self.storage), "pin": "2580"},
+            {"action": "vault_save", "storageDir": str(self.storage), "pin": "2580", "entries": []},
+            {"action": "vault_change_pin", "storageDir": str(self.storage), "currentPin": "2580", "newPin": "9417"},
+        ):
+            res = run_cli(req, self.env)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "invalid_vault")
+
+        init_res = run_cli({"action": "vault_init", "storageDir": str(self.storage), "pin": "2580"}, self.env)
+        self.assertFalse(init_res["ok"])
+        self.assertEqual(init_res["code"], "vault_exists")
+
+        # Named pipe (FIFO) must not hang and must be rejected cleanly
+        (self.storage / "vault.enc").unlink()
+        os.mkfifo(self.storage / "vault.enc")
+        fifo_res = run_cli({"action": "vault_unlock", "storageDir": str(self.storage), "pin": "2580"}, self.env)
+        self.assertFalse(fifo_res["ok"])
+        self.assertEqual(fifo_res["code"], "invalid_vault")
+
+    def test_oversized_files_rejected_across_status_unlock_save_and_change_pin(self) -> None:
+        self.storage.mkdir(parents=True, exist_ok=True)
+
+        # Oversized ideas.md (> 2 MiB)
+        (self.storage / "ideas.md").write_bytes(b"a" * (ideavault.MAX_IDEAS_BYTES + 1))
+        st = run_cli({"action": "status", "storageDir": str(self.storage), "ideasFile": "ideas.md"}, self.env)
+        self.assertFalse(st["ok"])
+        self.assertEqual(st["code"], "file_too_large")
+
+        # Oversized vault.enc (> MAX_VAULT_FILE_BYTES) rejected on unlock, save, and change_pin
+        (self.storage / "vault.enc").write_bytes(b"{" + b" " * ideavault.MAX_VAULT_FILE_BYTES + b"}")
+        for req in (
+            {"action": "vault_unlock", "storageDir": str(self.storage), "pin": "2580"},
+            {"action": "vault_save", "storageDir": str(self.storage), "pin": "2580", "entries": []},
+            {"action": "vault_change_pin", "storageDir": str(self.storage), "currentPin": "2580", "newPin": "9417"},
+        ):
+            res = run_cli(req, self.env)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "vault_too_large")
 
 
 if __name__ == "__main__":

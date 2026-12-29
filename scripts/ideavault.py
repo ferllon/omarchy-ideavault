@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
 import os
@@ -32,6 +33,9 @@ from typing import Any
 
 MAX_IDEAS_BYTES = 2 * 1024 * 1024  # 2 MiB safety bound
 MAX_VAULT_BYTES = 2 * 1024 * 1024  # 2 MiB safety bound
+MAX_VAULT_FILE_BYTES = MAX_VAULT_BYTES * 2  # base64 JSON envelope bound
+MAX_CONFIG_BYTES = 64 * 1024  # 64 KiB safety bound
+MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB stdin JSON bound
 MAX_PIN_LEN = 128
 MIN_PIN_LEN = 4
 SCRYPT_N = 32768
@@ -309,12 +313,95 @@ def _config_path() -> Path:
     return Path(state_home) / "omarchy-ideavault" / "config.json"
 
 
+def _is_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _read_regular_file_bytes(
+    path: Path,
+    max_bytes: int,
+    *,
+    too_large_code: str,
+    too_large_msg: str,
+    not_regular_code: str | None = None,
+    not_regular_msg: str = "Path is not a regular file",
+) -> bytes | None:
+    """Open path once with O_NOFOLLOW|O_NONBLOCK, validate via fstat, and read up to max_bytes."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            if not_regular_code is not None:
+                raise VaultError(not_regular_code, not_regular_msg) from exc
+            return None
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if not_regular_code is not None:
+                raise VaultError(not_regular_code, not_regular_msg)
+            return None
+        if st.st_size > max_bytes:
+            raise VaultError(too_large_code, too_large_msg)
+
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise VaultError(too_large_code, too_large_msg)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_vault_envelope(vault_path: Path, *, missing_ok: bool = False) -> dict[str, Any] | None:
+    raw = _read_regular_file_bytes(
+        vault_path,
+        MAX_VAULT_FILE_BYTES,
+        too_large_code="vault_too_large",
+        too_large_msg="Vault file exceeds size limit",
+        not_regular_code="invalid_vault",
+        not_regular_msg="Vault path is not a regular file",
+    )
+    if raw is None:
+        if missing_ok:
+            return None
+        raise VaultError("vault_missing", "No vault exists in this folder yet")
+    try:
+        envelope = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise VaultError("invalid_vault", "Vault file is not valid JSON") from exc
+    if not isinstance(envelope, dict):
+        raise VaultError("invalid_vault", "Vault file is not a valid JSON object")
+    return envelope
+
+
 def _load_saved_config() -> dict[str, Any]:
     path = _config_path()
-    if not path.is_file() or path.is_symlink():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = _read_regular_file_bytes(
+            path,
+            MAX_CONFIG_BYTES,
+            too_large_code="invalid_config",
+            too_large_msg="Config file exceeds size limit",
+        )
+        if raw is None:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -348,13 +435,14 @@ def handle_status(req: dict[str, Any]) -> dict[str, Any]:
     ideas_path = storage_dir / filename
     vault_path = _vault_path(storage_dir)
 
-    content = ""
-    ideas_exists = ideas_path.is_file() and not ideas_path.is_symlink()
-    if ideas_exists:
-        size = ideas_path.stat().st_size
-        if size > MAX_IDEAS_BYTES:
-            raise VaultError("file_too_large", "Markdown file exceeds the 2 MiB limit")
-        content = ideas_path.read_text(encoding="utf-8", errors="replace")
+    raw_ideas = _read_regular_file_bytes(
+        ideas_path,
+        MAX_IDEAS_BYTES,
+        too_large_code="file_too_large",
+        too_large_msg="Markdown file exceeds the 2 MiB limit",
+    )
+    ideas_exists = raw_ideas is not None
+    content = raw_ideas.decode("utf-8", errors="replace") if raw_ideas is not None else ""
 
     return {
         "ok": True,
@@ -365,7 +453,7 @@ def handle_status(req: dict[str, Any]) -> dict[str, Any]:
         "ideasExists": ideas_exists,
         "content": content,
         "mdFiles": _list_md_files(storage_dir),
-        "vaultExists": vault_path.is_file() and not vault_path.is_symlink(),
+        "vaultExists": _is_regular_file(vault_path),
         "vaultPath": str(vault_path),
         "autoLockMinutes": saved.get("autoLockMinutes"),
     }
@@ -445,7 +533,7 @@ def handle_browse_dir(req: dict[str, Any]) -> dict[str, Any]:
 def handle_vault_init(req: dict[str, Any]) -> dict[str, Any]:
     storage_dir = _resolve_dir(req.get("storageDir"))
     vault_path = _vault_path(storage_dir)
-    if vault_path.exists():
+    if vault_path.exists() or vault_path.is_symlink():
         raise VaultError("vault_exists", "A vault already exists in this folder")
     pin = req.get("pin", "")
     envelope = encrypt_vault_payload(pin, [])
@@ -456,15 +544,8 @@ def handle_vault_init(req: dict[str, Any]) -> dict[str, Any]:
 def handle_vault_unlock(req: dict[str, Any]) -> dict[str, Any]:
     storage_dir = _resolve_dir(req.get("storageDir"))
     vault_path = _vault_path(storage_dir)
-    if not vault_path.is_file() or vault_path.is_symlink():
-        raise VaultError("vault_missing", "No vault exists in this folder yet")
-    if vault_path.stat().st_size > MAX_VAULT_BYTES * 2:
-        raise VaultError("vault_too_large", "Vault file exceeds size limit")
-    try:
-        envelope = json.loads(vault_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise VaultError("invalid_vault", "Vault file is not valid JSON") from exc
-
+    envelope = _read_vault_envelope(vault_path, missing_ok=False)
+    assert envelope is not None
     entries = decrypt_vault_payload(req.get("pin", ""), envelope)
     return {"ok": True, "entries": entries, "vaultExists": True}
 
@@ -478,11 +559,8 @@ def handle_vault_save(req: dict[str, Any]) -> dict[str, Any]:
         raise VaultError("invalid_entries", "Entries must be a list")
 
     # Verify the PIN against the existing vault before overwriting so a bug cannot clobber it
-    if vault_path.is_file() and not vault_path.is_symlink():
-        try:
-            existing = json.loads(vault_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise VaultError("invalid_vault", "Existing vault file is unreadable") from exc
+    existing = _read_vault_envelope(vault_path, missing_ok=True)
+    if existing is not None:
         decrypt_vault_payload(pin, existing)
 
     envelope = encrypt_vault_payload(pin, entries)
@@ -493,16 +571,11 @@ def handle_vault_save(req: dict[str, Any]) -> dict[str, Any]:
 def handle_vault_change_pin(req: dict[str, Any]) -> dict[str, Any]:
     storage_dir = _resolve_dir(req.get("storageDir"))
     vault_path = _vault_path(storage_dir)
-    if not vault_path.is_file() or vault_path.is_symlink():
-        raise VaultError("vault_missing", "No vault exists in this folder yet")
+    existing = _read_vault_envelope(vault_path, missing_ok=False)
+    assert existing is not None
 
     current_pin = req.get("currentPin", "")
     new_pin = req.get("newPin", "")
-    try:
-        existing = json.loads(vault_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise VaultError("invalid_vault", "Vault file is not valid JSON") from exc
-
     entries = decrypt_vault_payload(current_pin, existing)
     envelope = encrypt_vault_payload(new_pin, entries)
     _atomic_write_text(vault_path, json.dumps(envelope, indent=2) + "\n", mode=0o600)
@@ -547,11 +620,27 @@ def handle_copy(req: dict[str, Any]) -> dict[str, Any]:
     if sensitive:
         cmd.append("--sensitive")
 
-    proc = subprocess.run(cmd, input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
-    if proc.returncode != 0 and sensitive:
-        # Fallback if an older wl-copy lacks --sensitive
-        proc = subprocess.run([wl_copy], input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=text.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise VaultError(
+            "sensitive_copy_failed" if sensitive else "copy_failed",
+            "Timed out copying to Wayland clipboard",
+        ) from exc
+
     if proc.returncode != 0:
+        if sensitive:
+            raise VaultError(
+                "sensitive_copy_failed",
+                "Failed to copy secret securely (wl-copy --sensitive failed)",
+            )
         raise VaultError("copy_failed", "Failed to copy to Wayland clipboard")
 
     if sensitive and clear_after > 0:
@@ -757,7 +846,9 @@ def main(argv: list[str]) -> int:
             return 0
 
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(MAX_REQUEST_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_REQUEST_BYTES:
+            raise VaultError("request_too_large", "Request payload exceeds maximum allowed size")
         req = json.loads(raw) if raw.strip() else {}
         if not isinstance(req, dict):
             raise VaultError("invalid_request", "Request must be a JSON object")

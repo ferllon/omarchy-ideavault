@@ -96,6 +96,7 @@ Panel {
   property string vaultError: ""
   property bool vaultPasswordRevealed: false
   property int vaultLockRemainingSeconds: 0
+  property int vaultUnlockToken: 0
 
   readonly property var filteredVaultEntries: Model.filterItems(vaultEntries, vaultSearch, ["title", "username", "url", "notes"])
   readonly property var selectedVaultEntry: {
@@ -261,7 +262,10 @@ Panel {
       root.vaultExists = res.vaultExists === true
       root.ideas = Model.parseIdeasMarkdown(res.content || "", root.activeIdeasFile.replace(/\.md$/i, ""))
       root.selectedIdeaId = ""
-      if (dirChanged && root.vaultUnlocked) root.lockVault()
+      if (dirChanged) {
+        root.vaultUnlockToken += 1
+        if (root.vaultUnlocked) root.lockVault()
+      }
       root.showBanner(strings.t("settings.saved"), false)
     }
   }
@@ -312,6 +316,7 @@ Panel {
   }
 
   function lockVault() {
+    vaultUnlockToken += 1
     vaultUnlocked = false
     vaultPin = ""
     vaultEntries = []
@@ -352,8 +357,9 @@ Panel {
         savedAutoLockMinutes = Number(res.autoLockMinutes)
       }
       ideas = Model.parseIdeasMarkdown(res.content || "", activeIdeasFile.replace(/\.md$/i, ""))
-      if (dirChanged && vaultUnlocked) {
-        lockVault()
+      if (dirChanged) {
+        vaultUnlockToken += 1
+        if (vaultUnlocked) lockVault()
       }
     })
   }
@@ -484,12 +490,24 @@ Panel {
       vaultError = strings.t("vault.error.pinMismatch")
       return
     }
+    vaultUnlockToken += 1
+    var reqToken = vaultUnlockToken
+    var reqDir = activeStorageDir !== "" ? activeStorageDir : configuredDir
     callBackend({ action: "vault_init", pin: pin }, function(res) {
       if (!res.ok) {
-        vaultError = res.error || "Failed to create vault"
+        if (reqToken === vaultUnlockToken && opened) {
+          vaultError = res.error || "Failed to create vault"
+        }
         return
       }
-      vaultExists = true
+      var currentDir = activeStorageDir !== "" ? activeStorageDir : configuredDir
+      if (currentDir === reqDir) {
+        vaultExists = true
+      }
+      // Discard pending unlock if the panel closed, locked, or started a newer request
+      if (reqToken !== vaultUnlockToken || !opened) {
+        return
+      }
       vaultPin = pin
       vaultEntries = []
       vaultUnlocked = true
@@ -504,7 +522,13 @@ Panel {
       vaultError = strings.t("vault.error.pinShort")
       return
     }
+    vaultUnlockToken += 1
+    var reqToken = vaultUnlockToken
     callBackend({ action: "vault_unlock", pin: pin }, function(res) {
+      // Discard pending unlock result if the panel closed, locked, or switched folder
+      if (reqToken !== vaultUnlockToken || !opened) {
+        return
+      }
       if (!res.ok) {
         vaultError = res.code === "wrong_pin" ? strings.t("vault.error.wrongPin") : (res.error || strings.t("vault.error.wrongPin"))
         return
@@ -519,14 +543,16 @@ Panel {
 
   function persistVault(nextEntries, onDone) {
     if (!vaultUnlocked || vaultPin === "") return
+    var reqToken = vaultUnlockToken
     touchVaultActivity()
     callBackend({ action: "vault_save", pin: vaultPin, entries: nextEntries }, function(res) {
       if (!res.ok) {
         showBanner(res.error || "Failed to save vault", true)
         return
       }
-      vaultEntries = nextEntries
       vaultExists = true
+      if (!vaultUnlocked || reqToken !== vaultUnlockToken) return
+      vaultEntries = nextEntries
       if (onDone) onDone()
     })
   }
@@ -680,7 +706,7 @@ Panel {
         showBanner(res.code === "wrong_pin" ? strings.t("vault.error.wrongPin") : (res.error || "Failed to change PIN"), true)
         return
       }
-      if (vaultUnlocked) {
+      if (vaultUnlocked && vaultPin === currentPin) {
         vaultPin = newPin
         touchVaultActivity()
       }
@@ -691,11 +717,11 @@ Panel {
 
   function copyText(text, sensitive, fieldKey) {
     if (sensitive) touchVaultActivity()
-    if (fieldKey) {
-      copiedFieldKey = fieldKey
-      copiedFieldTimer.restart()
-    }
     if (demo !== "") {
+      if (fieldKey) {
+        copiedFieldKey = fieldKey
+        copiedFieldTimer.restart()
+      }
       showBanner(sensitive ? strings.t("action.copiedSensitive").arg(clipboardClearSeconds) : strings.t("action.copied"), false)
       return
     }
@@ -708,6 +734,10 @@ Panel {
       if (!res.ok) {
         showBanner(res.error || "Copy failed", true)
         return
+      }
+      if (fieldKey) {
+        copiedFieldKey = fieldKey
+        copiedFieldTimer.restart()
       }
       if (sensitive && clipboardClearSeconds > 0) {
         showBanner(strings.t("action.copiedSensitive").arg(clipboardClearSeconds), false)
@@ -759,7 +789,10 @@ Panel {
       vaultExists = res.vaultExists === true
       ideas = Model.parseIdeasMarkdown(res.content || "", activeIdeasFile.replace(/\.md$/i, ""))
       selectedIdeaId = ""
-      if (dirChanged && vaultUnlocked) lockVault()
+      if (dirChanged) {
+        vaultUnlockToken += 1
+        if (vaultUnlocked) lockVault()
+      }
       showBanner(strings.t("settings.saved"), false)
     })
   }
@@ -897,6 +930,7 @@ Panel {
     } else {
       confirmDeleteIdeaId = ""
       confirmDeleteVaultId = ""
+      vaultUnlockToken += 1
       if (vaultUnlocked && effectiveAutoLockMinutes === 0 && demo === "") {
         lockVault()
       }
