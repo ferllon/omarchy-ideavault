@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "ferllon.ideavault",
+  "name": "IdeaVault",
+  "version": "1.0.0",
+  "author": "ferllon",
+  "license": "MIT",
+  "description": "Quick Markdown ideas notepad with copyable code blocks and a PIN-encrypted AES-256-GCM password vault stored in your chosen folder.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "IdeaVault",
+    "description": "Quick Markdown ideas and PIN-encrypted password vault in the bar.",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "storageDir": "",
+      "ideasFile": "",
+      "autoLockMinutes": 3,
+      "clipboardClearSeconds": 25
+    },
+    "schema": [
+      {
+        "key": "storageDir",
+        "type": "path",
+        "label": "Storage folder",
+        "defaultValue": "",
+        "description": "Folder for ideas.md and vault.enc. Leave empty to use the folder chosen in IdeaVault (default: ~/Documents/IdeaVault)."
+      },
+      {
+        "key": "ideasFile",
+        "type": "string",
+        "label": "Markdown filename",
+        "defaultValue": "",
+        "description": "Active Markdown file inside the storage folder (default: ideas.md)."
+      },
+      {
+        "key": "autoLockMinutes",
+        "type": "integer",
+        "label": "Vault auto-lock timeout (minutes)",
+        "description": "Minutes of inactivity before the PIN vault locks automatically. Set to 0 to lock immediately on close.",
+        "min": 0,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 3
+      },
+      {
+        "key": "clipboardClearSeconds",
+        "type": "integer",
+        "label": "Sensitive clipboard clear delay (seconds)",
+        "description": "Seconds before sensitive vault secrets copied to the clipboard are cleared automatically (0 disables).",
+        "min": 0,
+        "max": 300,
+        "step": 5,
+        "defaultValue": 25
+      }
+    ]
+  }
+}
